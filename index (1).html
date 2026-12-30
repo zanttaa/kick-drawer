@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>킥 서랍</title>
+<style>
+  :root { color-scheme: light dark; --bg:#eef0f3; --fg:#14171c; --line:#c5cad3; --hit:#2b4cff; --on:#dbe1ff; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#171a21; --fg:#e8eaf0; --line:#363c49; --hit:#8fa2ff; --on:#2a3266; } }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:"Pretendard","Malgun Gothic",sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:24px 16px; }
+  h1 { margin:0 0 12px; font-size:28px; }
+  .top { position:sticky; top:0; background:var(--bg); padding:8px 0; border-bottom:2px solid var(--fg); }
+  canvas { display:block; width:100%; height:96px; margin-top:8px; }
+  ul { list-style:none; margin:0; padding:0; }
+  li button { width:100%; text-align:left; font:inherit; color:inherit; background:none; border:0;
+              border-bottom:1px solid var(--line); padding:10px 8px; cursor:pointer; }
+  li small { display:block; margin-top:2px; white-space:pre-wrap; opacity:.75; }
+  .f { display:inline-block; margin:0 16px 12px 0; }
+  .f input { display:block; width:180px; }
+  summary { padding:10px 0; cursor:pointer; }
+  li button.on { background:var(--on); }
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <h1>킥 서랍</h1>
+    <input type="file" id="pick" webkitdirectory multiple aria-label="킥 폴더 선택">
+    <canvas id="wave" width="1200" height="192"></canvas>
+    <p id="msg">킥 폴더를 선택하세요. 파일은 업로드되지 않고 이 컴퓨터에서만 읽어요.</p>
+  </div>
+  <details id="tools">
+    <summary>필터와 정렬 (슬라이더는 내 킥 안에서의 순위 0~100)</summary>
+    <p><select id="sort" aria-label="정렬 기준"></select> <button id="reset" type="button">필터 초기화</button></p>
+    <div id="filters"></div>
+  </details>
+  <ul id="list"></ul>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let ctx, source, request = 0, batch = 0;
+
+// ---- 분석 (kick_sort.py와 같은 계산) ----
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len;
+    for (let k = 0; k < len / 2; k++) {
+      const wr = Math.cos(ang * k), wi = Math.sin(ang * k);
+      for (let a = k; a < n; a += len) {
+        const b = a + len / 2;
+        const tr = re[b] * wr - im[b] * wi, ti = re[b] * wi + im[b] * wr;
+        re[b] = re[a] - tr; im[b] = im[a] - ti;
+        re[a] += tr; im[a] += ti;
+      }
+    }
+  }
+}
+
+function analyze(chs, sr) {
+  const len = chs[0].length;
+  const amp = new Float32Array(len);
+  for (const c of chs) for (let i = 0; i < len; i++) amp[i] = Math.max(amp[i], Math.abs(c[i]));
+  let peak = 0;
+  for (const v of amp) peak = Math.max(peak, v);
+  if (!peak) return null;
+  const t10 = amp.findIndex(v => v >= 0.1 * peak);
+  const t90 = amp.findIndex(v => v >= 0.9 * peak);
+  let end = len - 1;
+  while (amp[end] < 0.01 * peak) end--;
+
+  const stop = Math.min(len, t10 + Math.floor(0.05 * sr));
+  let top = 0, sum = 0;
+  for (let i = t10; i < stop; i++) {
+    let m = 0;
+    for (const c of chs) m += c[i] / chs.length;
+    top = Math.max(top, Math.abs(m));
+    sum += m * m;
+  }
+  const punch = top / (Math.sqrt(sum / (stop - t10)) + 1e-12);
+
+  let n = 1;
+  while (n < end + 1 - t10) n <<= 1;
+  const e = [0, 0, 0, 0];
+  for (const c of chs) {
+    const re = new Float64Array(n), im = new Float64Array(n);
+    re.set(c.subarray(t10, end + 1));
+    fft(re, im);
+    for (let k = 0; k <= n / 2; k++) {
+      const f = k * sr / n;
+      const band = f < 60 ? 0 : f < 200 ? 1 : f < 2000 ? 2 : 3;
+      e[band] += (re[k] ** 2 + im[k] ** 2) * (k === 0 || k === n / 2 ? 1 : 2);
+    }
+  }
+  const total = e[0] + e[1] + e[2] + e[3] + 1e-12;
+  return [((t90 - t10) / sr * 1000).toFixed(2), Math.round((end - t10) / sr * 1000),
+          punch.toFixed(2), ...e.map(v => (v / total * 100).toFixed(1))];
+}
+
+const NAMES = ["어택(ms)", "길이(ms)", "펀치", "서브%", "바디%", "중역%", "하이%"];
+
+// ---- 필터와 정렬 ----
+const range = NAMES.map(() => [0, 100]);
+let rows = [];
+
+for (const [i, label] of ["이름순", ...NAMES.flatMap(n => [n + " 낮은 순", n + " 높은 순"])].entries())
+  $("sort").add(new Option(label, i));
+$("sort").onchange = apply;
+
+NAMES.forEach((name, i) => {
+  const box = document.createElement("div");
+  box.className = "f";
+  const label = document.createElement("b");
+  const show = () => label.textContent = `${name} ${range[i][0]}~${range[i][1]}`;
+  box.append(label);
+  [0, 1].forEach(m => {
+    const r = document.createElement("input");
+    r.type = "range"; r.min = 0; r.max = 100; r.value = range[i][m];
+    r.setAttribute("aria-label", name + (m ? " 최대" : " 최소"));
+    r.oninput = () => { range[i][m] = +r.value; show(); apply(); };
+    box.append(r);
+  });
+  show();
+  $("filters").append(box);
+});
+
+$("reset").onclick = () => {
+  document.querySelectorAll("#filters .f").forEach((box, i) => {
+    const [lo, hi] = box.querySelectorAll("input");
+    lo.value = 0; hi.value = 100;
+    range[i] = [0, 100];
+    box.querySelector("b").textContent = `${NAMES[i]} 0~100`;
+  });
+  apply();
+};
+
+function apply() {
+  const done = rows.filter(r => r.v);
+  const sorted = NAMES.map((_, i) => done.map(r => r.v[i]).sort((a, b) => a - b));
+  const key = +$("sort").value;
+  const col = Math.floor((key - 1) / 2), dir = key % 2 ? 1 : -1;
+  const order = [...rows].sort((a, b) =>
+    key && a.v && b.v ? dir * (a.v[col] - b.v[col]) : a.i - b.i);
+  const filtering = range.some(([lo, hi]) => lo > 0 || hi < 100);
+  let shown = 0;
+  for (const r of order) {
+    const ok = !filtering || (!!r.v && range.every(([lo, hi], i) => {
+      const rank = done.length > 1 ? 100 * sorted[i].indexOf(r.v[i]) / (done.length - 1) : 50;
+      return rank >= lo && rank <= hi;
+    }));
+    r.li.hidden = !ok;
+    if (ok) shown++;
+    $("list").append(r.li);
+  }
+  if (rows.length) $("msg").textContent = `${shown} / ${rows.length}개`;
+}
+
+async function analyzeAll(items, mine) {
+  const decoder = new OfflineAudioContext(1, 1, 44100);
+  for (const [file, info, row] of items) {
+    if (mine !== batch) return;       // 다른 폴더를 고르면 중단
+    try {
+      const b = await decoder.decodeAudioData(await file.arrayBuffer());
+      const chs = Array.from({ length: b.numberOfChannels }, (_, i) => b.getChannelData(i));
+      const v = analyze(chs, b.sampleRate);
+      row.v = v && v.map(Number);
+      info.textContent = v ? v.map((x, i) => `${NAMES[i]} ${x}`).join("  ") : "소리 없음";
+    } catch {
+      info.textContent = "분석할 수 없는 파일";
+    }
+    await new Promise(r => setTimeout(r));
+  }
+  if (mine === batch) apply();
+}
+
+$("pick").addEventListener("change", e => {
+  const files = [...e.target.files]
+    .filter(f => /\.(wav|aiff?|flac|mp3)$/i.test(f.name))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  $("list").textContent = "";
+  const items = [];
+  rows = [];
+  for (const file of files) {
+    const btn = document.createElement("button");
+    btn.textContent = file.name;
+    btn.onclick = () => play(file, btn);
+    const li = document.createElement("li");
+    const info = document.createElement("small");
+    btn.append(info);
+    const row = { i: rows.length, li, v: null };
+    rows.push(row);
+    items.push([file, info, row]);
+    li.append(btn);
+    $("list").append(li);
+  }
+  $("msg").textContent = files.length
+    ? `${files.length}개. 누르거나 위아래 화살표로 들어보세요.`
+    : "소리 파일이 없어요. 다른 폴더를 선택하세요.";
+  analyzeAll(items, ++batch);
+});
+
+async function play(file, btn) {
+  const mine = ++request;            // 빠르게 넘길 때 마지막 선택만 재생
+  ctx ??= new AudioContext();
+  await ctx.resume();
+  document.querySelector(".on")?.classList.remove("on");
+  btn.classList.add("on");
+  btn.focus();
+  try {
+    const buffer = await ctx.decodeAudioData(await file.arrayBuffer());
+    if (mine !== request) return;
+    source?.stop();
+    source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+    source.start();
+    draw(buffer.getChannelData(0));
+    $("msg").textContent = `${file.name} (${Math.round(buffer.duration * 1000)}ms)`;
+  } catch {
+    if (mine === request) $("msg").textContent = `${file.name}: 이 브라우저가 읽지 못하는 형식이에요.`;
+  }
+}
+
+function draw(data) {
+  const c = $("wave"), g = c.getContext("2d");
+  g.clearRect(0, 0, c.width, c.height);
+  g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--hit");
+  const step = data.length / c.width;
+  for (let x = 0; x < c.width; x++) {
+    let max = 0;
+    for (let i = Math.floor(x * step); i < (x + 1) * step && i < data.length; i++)
+      max = Math.max(max, Math.abs(data[i]));
+    const h = Math.max(1, max * c.height);
+    g.fillRect(x, (c.height - h) / 2, 1, h);
+  }
+}
+
+document.addEventListener("keydown", e => {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  if (e.target.matches("input, select")) return;
+  const items = [...document.querySelectorAll("li:not([hidden]) button")];
+  if (!items.length) return;
+  e.preventDefault();
+  const now = items.findIndex(b => b.classList.contains("on"));
+  const next = Math.min(items.length - 1, Math.max(0, now + (e.key === "ArrowDown" ? 1 : -1)));
+  items[next].click();
+});
+</script>
+</body>
+</html>
